@@ -18,7 +18,7 @@
     "LICENSE"
   ],
   "scripts": {
-    "test": "node --test tests/triggers.test.js",
+    "test": "node --test tests/*.test.js",
     "prepublishOnly": "npm test"
   },
   "keywords": [

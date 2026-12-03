@@ -7,7 +7,7 @@
 
 const DEFAULT_BASE_URL = "https://api.ainative.studio";
 const INSTANT_DB_PATH = "/api/v1/public/instant-db";
-const HOOKS_PATH = "/api/v1/zerodb/hooks";
+const HOOKS_PATH = "/api/v1/hooks";
 
 // ---------------------------------------------------------------------------
 // Helpers

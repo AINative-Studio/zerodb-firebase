@@ -1,29 +1,31 @@
 /**
- * Guards the hooks API path against regressing to a route that does not exist.
+ * Guards the hooks API path.
  *
- * HOOKS_PATH was "/api/v1/hooks", which 404s on the live API. Verified by probe
- * with a control:
+ * History worth recording, because the first fix here was wrong:
  *
- *   POST /api/v1/hooks            -> 404   (what this package called)
- *   POST /api/v1/public/hooks     -> 405   (route exists)
- *   POST /api/v1/zerodb/hooks     -> 405   (route exists)
- *   POST /api/v1/zzz-control-xyz  -> 404   (control)
+ * `/api/v1/hooks` 404s and `/api/v1/hooks/` 401s — the difference is a single
+ * trailing slash. A 404 reads as "this feature does not exist", so the original
+ * 404 was misdiagnosed as a wrong *prefix*, and this package was changed to
+ * `/api/v1/zerodb/hooks`. That path does not exist either:
  *
- * The control proves 404 means "route absent", not "needs auth" — 405 is
- * method-not-allowed, which requires the route to be present.
+ *   POST /api/v1/zerodb/hooks           -> 405
+ *   POST /api/v1/zerodb/zzz-nope-hooks  -> 405   <- a path that cannot exist
  *
- * Every createHook / listHooks / deleteHook call therefore failed for every
- * user. The existing suite passed throughout, because it asserts against a
- * mocked server that happily answers whatever path the code sends — which is
- * precisely how this shipped. This test reads the SOURCE instead, the one check
- * a mock cannot invalidate.
+ * The 405 proved nothing: this API returns 405 for nonsense paths in that
+ * namespace. The authoritative answer came from the server's own router and
+ * OpenAPI schema, not from probing:
  *
- * Both builds are checked: index.cjs is `main` (CommonJS consumers) and
- * index.js is exports.import (ESM), so fixing only one would leave most
- * installs broken.
+ *   main.py    include_router(hooks_router, prefix="/api/v1")
+ *   hooks.py   APIRouter(prefix="/hooks")
+ *   schema     /api/v1/hooks/  and  /api/v1/hooks/{hook_id}
  *
- * `/api/v1/zerodb/hooks` is chosen over `/api/v1/public/hooks` for consistency
- * with the sibling zerodb-neon package, which already uses it.
+ * So `/api/v1/hooks` was correct all along. AINative-Studio/core#11346 makes the
+ * server answer both spellings, with the slashless form canonical — matching the
+ * 2792 other collection routes that already omit the slash, against 60 that
+ * require it.
+ *
+ * These tests therefore pin the slashless path and explicitly reject the
+ * invented `/zerodb/` prefix.
  */
 
 import { describe, it } from "node:test";
@@ -34,26 +36,62 @@ import { dirname, join } from "node:path";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 
+// index.cjs is `main`, so CommonJS consumers depend on it too — both builds
+// must agree.
+const BUILDS = ["index.js", "index.cjs"];
+
+function source(file) {
+  // Strip comments so this block's own narrative neither satisfies nor trips
+  // the assertions below.
+  return readFileSync(join(root, file), "utf8")
+    .split("\n")
+    .filter((l) => {
+      const t = l.trimStart();
+      return !t.startsWith("*") && !t.startsWith("/*") && !t.startsWith("//");
+    })
+    .join("\n");
+}
+
 describe("hooks API path", () => {
-  for (const file of ["index.js", "index.cjs"]) {
-    it(`${file} does not use the 404 path /api/v1/hooks`, () => {
-      const src = readFileSync(join(root, file), "utf8");
-      // Match the bare path, not /api/v1/public/hooks or /api/v1/zerodb/hooks.
-      const bad = src.match(/["'`]\/api\/v1\/hooks\b/g) || [];
-      assert.equal(
-        bad.length,
-        0,
-        `${file} still calls /api/v1/hooks, which returns 404 on the live API`,
+  for (const file of BUILDS) {
+    it(`${file} uses /api/v1/hooks`, () => {
+      assert.match(
+        source(file),
+        /["'`]\/api\/v1\/hooks["'`]/,
+        `${file} does not declare the /api/v1/hooks path`,
       );
     });
 
-    it(`${file} uses a hooks path that exists`, () => {
-      const src = readFileSync(join(root, file), "utf8");
-      assert.ok(
-        /["'`]\/api\/v1\/(zerodb|public)\/hooks\b/.test(src),
-        `${file} has no valid hooks path — this test must not pass simply ` +
-          "because the path was deleted",
+    it(`${file} does not use the invented /api/v1/zerodb/hooks prefix`, () => {
+      assert.doesNotMatch(
+        source(file),
+        /\/api\/v1\/zerodb\/hooks/,
+        `${file} uses /api/v1/zerodb/hooks, which does not exist — a nonsense ` +
+          `sibling under /api/v1/zerodb/ returns identical status codes`,
+      );
+    });
+
+    it(`${file} keeps the path constant free of a trailing slash`, () => {
+      // A trailing slash on the shared constant yields /api/v1/hooks//{id} for
+      // per-hook requests. The server accepts both collection spellings, so the
+      // constant stays slash-free.
+      assert.doesNotMatch(
+        source(file),
+        /["'`]\/api\/v1\/hooks\/["'`]/,
+        `${file} has a trailing slash on the path constant`,
       );
     });
   }
+
+  it("both builds agree on the path", () => {
+    const paths = BUILDS.map((f) => {
+      const m = source(f).match(/["'`](\/api\/v1\/[a-z/]*hooks)["'`]/);
+      return m && m[1];
+    });
+    assert.equal(
+      paths[0],
+      paths[1],
+      `index.js and index.cjs disagree: ${JSON.stringify(paths)}`,
+    );
+  });
 });
